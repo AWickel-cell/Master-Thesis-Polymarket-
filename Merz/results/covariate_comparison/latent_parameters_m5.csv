@@ -1,0 +1,2 @@
+model,sigma,phi,sigma_s,gamma_zero,delta_price_change,half_life_hours
+Uncertainty + latent price change,1.96601923170602,0.9846905837267841,0.1600463491813493,-1.202536227748746,-0.008963203963748813,44.928407854204146

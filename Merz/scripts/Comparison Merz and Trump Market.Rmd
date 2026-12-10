@@ -1,0 +1,581 @@
+---
+title: "Comparison Merz and Trump Market"
+author: "Anne Wickel"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+geometry: margin=2.5cm
+fontsize: 11pt
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(lubridate)
+library(scales)
+library(knitr)
+
+project_dir <- "C:/Users/annew/Masterarbeit/Polymarket"
+
+knitr::opts_knit$set(root.dir = project_dir)
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.pos = "H",
+  fig.width = 7,
+  fig.height = 3,
+  out.width = "95%",
+  dpi = 300
+)
+
+theme_set(
+  theme_bw(base_size = 11) +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom"
+    )
+)
+
+market_colors <- c(
+  "Trump" = "#4C78A8",
+  "Merz" = "#D49A46"
+)
+
+load_results <- function(path) {
+  readRDS(file.path(project_dir, path))
+}
+
+trump_outliers <- load_results(
+  "results/outlier_detection/outlier_results.rds"
+)
+
+merz_outliers <- load_results(
+  "merz/results/outlier_detection/outlier_results.rds"
+)
+
+trump_collective <- load_results(
+  "results/collective_anomaly_detection/collective_anomaly_results.rds"
+)
+
+merz_collective <- load_results(
+  "merz/results/collective_anomaly_detection/collective_anomaly_results.rds"
+)
+
+trump_wallet <- load_results(
+  "results/wallet_analysis/wallet_results.rds"
+)
+
+merz_wallet <- load_results(
+  "merz/results/wallet_analysis/wallet_results.rds"
+)
+
+outliers <- bind_rows(
+  Trump = trump_outliers,
+  Merz = merz_outliers,
+  .id = "market"
+)
+
+rolling_scores <- bind_rows(
+  Trump = trump_collective$rolling_scores,
+  Merz = merz_collective$rolling_scores,
+  .id = "market"
+)
+
+episodes <- bind_rows(
+  Trump = trump_collective$anomaly_episodes,
+  Merz = merz_collective$anomaly_episodes,
+  .id = "market"
+)
+
+wallet_summary <- bind_rows(
+  Trump = trump_wallet$wallet_summary,
+  Merz = merz_wallet$wallet_summary,
+  .id = "market"
+)
+
+wallet_stats <- bind_rows(
+  Trump = trump_wallet$wallet_stats,
+  Merz = merz_wallet$wallet_stats,
+  .id = "market"
+)
+
+hourly_analysis <- bind_rows(
+  Trump = trump_wallet$hourly_analysis,
+  Merz = merz_wallet$hourly_analysis,
+  .id = "market"
+)
+
+episode_comparison <- bind_rows(
+  Trump = trump_wallet$episode_comparison,
+  Merz = merz_wallet$episode_comparison,
+  .id = "market"
+)
+
+num <- function(x, digits = 0) {
+  formatC(
+    x,
+    format = "f",
+    digits = digits,
+    big.mark = ","
+  )
+}
+
+pct <- function(x, digits = 1) {
+  paste0(num(100 * x, digits), "%")
+}
+
+comparison_table <- function(data, caption) {
+
+  data |>
+    pivot_longer(
+      cols = -market,
+      names_to = "Statistic",
+      values_to = "Value"
+    ) |>
+    pivot_wider(
+      names_from = market,
+      values_from = Value
+    ) |>
+    select(Statistic, Trump, Merz) |>
+    kable(
+      caption = caption,
+      booktabs = TRUE,
+      align = c("l", "r", "r")
+    )
+}
+```
+
+# Data Overview
+
+- **Trump:** Will Trump be out as President before 2027?
+- **Merz:** Will Friedrich Merz be the next Chancellor of Germany?
+
+```{r data-overview}
+outliers |>
+  group_by(market) |>
+  summarise(
+    start = min(hour),
+    end = max(hour) + hours(1),
+    n_hours = n(),
+    zero_share = mean(volume_usd == 0),
+    total_volume = sum(volume_usd),
+    mean_volume = mean(volume_usd),
+    max_volume = max(volume_usd),
+    .groups = "drop"
+  ) |>
+  left_join(
+    wallet_stats |>
+      group_by(market) |>
+      summarise(
+        n_trades = sum(n_trades),
+        n_wallets = n(),
+        .groups = "drop"
+      ),
+    by = "market"
+  ) |>
+  transmute(
+    market,
+    "Start (UTC)" = format(start, "%Y-%m-%d %H:%M", tz = "UTC"),
+    "End (exclusive, UTC)" = format(end, "%Y-%m-%d %H:%M", tz = "UTC"),
+    "Observation hours" = num(n_hours),
+    "Zero-volume share" = pct(zero_share),
+    "Number of trades" = num(n_trades),
+    "Number of wallets" = num(n_wallets),
+    "Total volume (USD)" = num(total_volume),
+    "Mean hourly volume (USD)" = num(mean_volume),
+    "Maximum hourly volume (USD)" = num(max_volume)
+  ) |>
+  comparison_table("Descriptive statistics.")
+```
+
+The Merz market exhibits more frequent trading activity and higher average hourly volume.
+
+# Model Diagnostics
+
+```{r diagnostics}
+outliers |>
+  group_by(market) |>
+  summarise(
+    observed_zero = mean(volume_usd == 0),
+    predicted_zero = mean(pi_zero),
+    residual_mean = mean(residual),
+    residual_sd = sd(residual),
+    positive_mean = mean(residual_positive, na.rm = TRUE),
+    positive_sd = sd(residual_positive, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  transmute(
+    market,
+    "Observed zero share" = pct(observed_zero, 2),
+    "Predicted zero share" = pct(predicted_zero, 2),
+    "Mean pseudo-residual" = num(residual_mean, 3),
+    "SD pseudo-residual" = num(residual_sd, 3),
+    "Mean positive residual" = num(positive_mean, 3),
+    "SD positive residual" = num(positive_sd, 3)
+  ) |>
+  comparison_table("Model diagnostics.")
+```
+
+```{r qq-comparison, fig.height=2.8, fig.cap="Normal Q-Q plots of the pseudo-residuals."}
+ggplot(outliers, aes(sample = residual, color = market)) +
+  stat_qq(size = 0.6, alpha = 0.6) +
+  stat_qq_line(color = "grey30", linetype = "dashed") +
+  facet_wrap(~ market) +
+  scale_color_manual(values = market_colors) +
+  labs(
+    x = "Theoretical quantiles",
+    y = "Empirical quantiles"
+  ) +
+  theme(legend.position = "none")
+```
+
+```{r acf-comparison, fig.height=2.5, fig.cap="Autocorrelation of the pseudo-residuals."}
+acf_data <- outliers |>
+  group_by(market) |>
+  group_modify(function(data, key) {
+
+    a <- acf(
+      data$residual,
+      lag.max = 72,
+      plot = FALSE
+    )
+
+    tibble(
+      lag = as.numeric(a$lag),
+      acf = as.numeric(a$acf),
+      bound = 1.96 / sqrt(nrow(data))
+    )
+  }) |>
+  ungroup() |>
+  filter(lag > 0)
+
+ggplot(acf_data, aes(lag, acf)) +
+  geom_hline(yintercept = 0, color = "grey40") +
+  geom_segment(
+    aes(xend = lag, yend = 0, color = market)
+  ) +
+  geom_line(
+    aes(y = bound),
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+  geom_line(
+    aes(y = -bound),
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+  facet_wrap(~ market) +
+  scale_color_manual(values = market_colors) +
+  labs(
+    x = "Lag (hours)",
+    y = "Autocorrelation"
+  ) +
+  theme(legend.position = "none")
+```
+
+# Outlier Detection
+
+## Point Outliers
+
+The 99.8th and 99.94th predictive percentiles are used as thresholds for outliers and extreme outliers, respectively.
+
+```{r point-summary}
+outliers |>
+  group_by(market) |>
+  summarise(
+    n_hours = n(),
+    n_flagged = sum(flagged),
+    n_extreme = sum(extreme),
+    n_positive_flagged = sum(flagged_positive, na.rm = TRUE),
+    n_positive_extreme = sum(extreme_positive, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  transmute(
+    market,
+    "Point outliers" = num(n_flagged),
+    "Extreme outliers" = num(n_extreme),
+    "Outlier share" = pct(n_flagged / n_hours, 3),
+    "Extreme outlier share" = pct(n_extreme / n_hours, 3),
+    "Expected outliers" = num(n_hours * 0.002, 2),
+    "Expected extreme outliers" = num(n_hours * 0.0006, 2),
+    "Conditional positive outliers" = num(n_positive_flagged),
+    "Conditional positive extreme outliers" = num(n_positive_extreme)
+  ) |>
+  comparison_table("Point outlier detection.")
+```
+
+The Trump market exhibits a higher proportion of point and extreme outliers.
+
+## Collective Anomalies
+
+Rolling scores are evaluated for windows of 6, 12, 24 and 48 hours using the empirical 99.8th percentile.
+
+```{r collective-summary}
+rolling_scores |>
+  filter(!is.na(score)) |>
+  group_by(market, window) |>
+  summarise(
+    max_score = max(score),
+    threshold = quantile(score, 0.998),
+    n_exceedances = sum(score > threshold),
+    .groups = "drop"
+  ) |>
+  left_join(
+    episodes |>
+      count(market, window, name = "n_episodes"),
+    by = c("market", "window")
+  ) |>
+  mutate(
+    n_episodes = replace_na(n_episodes, 0L)
+  ) |>
+  arrange(desc(market), window) |>
+  transmute(
+    Market = market,
+    "Window (h)" = window,
+    "Max. score" = round(max_score, 2),
+    Threshold = round(threshold, 2),
+    Exceedances = n_exceedances,
+    Episodes = n_episodes
+  ) |>
+  kable(
+    booktabs = TRUE,
+    caption = "Collective anomaly detection."
+  )
+```
+
+None of the eight collective anomaly episodes in the Merz market contains a point outlier.
+
+The number of flagged windows is largely determined by the empirical threshold.
+
+# Wallet Analysis
+
+## General Wallet Statistics
+
+```{r wallet-summary}
+wallet_summary |>
+  transmute(
+    market,
+    "Number of wallets" = num(n_wallets),
+    "Mean trades per wallet" = num(mean_trades, 2),
+    "Median wallet volume (USD)" = num(median_volume, 2),
+    "Maximum wallet volume (USD)" = num(max_volume),
+    "Single-trade wallets" = pct(single_trade_share),
+    "Top 1 wallet share" = pct(top1_share, 2),
+    "Top 5 wallet share" = pct(top5_share, 2),
+    "Top 10 wallet share" = pct(top10_share, 2),
+    "Top 100 wallet share" = pct(top100_share, 2)
+  ) |>
+  comparison_table("Wallet-level statistics.")
+```
+
+The Merz market exhibits higher overall wallet concentration.
+
+## Point Outliers
+
+```{r point-wallet-summary}
+point_wallet_summary <- hourly_analysis |>
+  filter(volume_usd > 0) |>
+  mutate(
+    group = case_when(
+      extreme ~ "Extreme outlier",
+      flagged ~ "Outlier",
+      TRUE ~ "Normal"
+    ),
+    group = factor(
+      group,
+      levels = c("Normal", "Outlier", "Extreme outlier")
+    )
+  ) |>
+  group_by(market, group) |>
+  summarise(
+    n_hours = n(),
+    mean_wallets = mean(n_wallets),
+    mean_top1 = mean(top1_share),
+    median_top1 = median(top1_share),
+    .groups = "drop"
+  )
+
+point_wallet_summary |>
+  arrange(desc(market), group) |>
+  transmute(
+    Market = market,
+    Group = group,
+    Hours = n_hours,
+    "Mean wallets" = round(mean_wallets, 2),
+    "Mean top 1" = pct(mean_top1),
+    "Median top 1" = pct(median_top1)
+  ) |>
+  kable(
+    booktabs = TRUE,
+    caption = "Wallet concentration in positive-volume hours."
+  )
+```
+
+```{r point-wallet-plot, fig.height=2.8, fig.cap="Mean volume share of the largest wallet."}
+ggplot(
+  point_wallet_summary,
+  aes(group, mean_top1, fill = market)
+) +
+  geom_col(
+    position = position_dodge(width = 0.75),
+    width = 0.65
+  ) +
+  geom_text(
+    aes(label = percent(mean_top1, accuracy = 0.1)),
+    position = position_dodge(width = 0.75),
+    vjust = -0.5,
+    size = 3
+  ) +
+  scale_fill_manual(values = market_colors) +
+  scale_y_continuous(
+    labels = label_percent(),
+    limits = c(0, 1.1),
+    breaks = seq(0, 1, 0.25)
+  ) +
+  labs(
+    x = NULL,
+    y = "Largest wallet share",
+    fill = NULL
+  )
+```
+
+Point outliers exhibit higher wallet concentration in both markets. The extreme outlier category in the Merz market contains only one observation.
+
+## Collective Anomalies
+
+Each episode is compared with up to 200 reference periods of equal duration.
+
+```{r collective-wallet-summary}
+episode_comparison |>
+  group_by(market) |>
+  summarise(
+    n_episodes = n(),
+    higher_volume = sum(total_volume > regular_volume, na.rm = TRUE),
+    more_wallets = sum(n_wallets > regular_wallets, na.rm = TRUE),
+    lower_top1 = sum(top1_share < regular_top1_share, na.rm = TRUE),
+    .groups = "drop"
+  ) |>
+  transmute(
+    market,
+    "Number of episodes" = num(n_episodes),
+    "Higher trading volume" = paste0(higher_volume, "/", n_episodes),
+    "More active wallets" = paste0(more_wallets, "/", n_episodes),
+    "Lower largest wallet share" = paste0(lower_top1, "/", n_episodes)
+  ) |>
+  comparison_table("Comparison with duration-matched reference periods.")
+```
+
+```{r collective-wallet-plot, fig.height=3.2, fig.cap="Wallet concentration in anomaly episodes and reference periods."}
+ggplot(
+  episode_comparison,
+  aes(
+    regular_top1_share,
+    top1_share,
+    color = factor(window)
+  )
+) +
+  geom_abline(
+    intercept = 0,
+    slope = 1,
+    linetype = "dashed",
+    color = "grey40"
+  ) +
+  geom_point(size = 2.5) +
+  facet_wrap(~ market) +
+  scale_x_continuous(labels = label_percent()) +
+  scale_y_continuous(labels = label_percent()) +
+  scale_color_brewer(palette = "Dark2") +
+  coord_equal(
+    xlim = c(0, 1),
+    ylim = c(0, 1)
+  ) +
+  labs(
+    x = "Reference median",
+    y = "Anomaly episode",
+    color = "Window (h)"
+  )
+```
+
+Collective anomalies generally involve more active wallets and often exhibit lower wallet concentration.
+
+# Selected Case Studies
+
+```{r case-comparison}
+selected_cases <- bind_rows(
+
+  trump_wallet$episode_comparison |>
+    filter(window == 24, episode_rank == 1) |>
+    mutate(Event = "Venezuela"),
+
+  merz_wallet$episode_comparison |>
+    filter(window == 24, episode_rank == 1) |>
+    mutate(Event = "Federal election"),
+
+  merz_wallet$episode_comparison |>
+    filter(window == 6, episode_rank == 2) |>
+    mutate(Event = "March 16"),
+
+  merz_wallet$episode_comparison |>
+    filter(window == 48, episode_rank == 1) |>
+    mutate(Event = "Chancellor election")
+)
+
+selected_cases |>
+  transmute(
+    Event,
+    "Duration (h)" = duration_hours,
+    "Volume (USD)" = num(total_volume),
+    Wallets = n_wallets,
+    "Top 1 share" = pct(top1_share),
+    "Reference" = pct(regular_top1_share)
+  ) |>
+  kable(
+    booktabs = TRUE,
+    caption = "Selected collective anomaly episodes."
+  )
+```
+
+The Venezuela, federal election and chancellor election episodes exhibit increased market participation and lower wallet concentration relative to their reference periods.
+
+In contrast, the March 16 episode is dominated by a single wallet, accounting for 76.9% of the total trading volume.
+
+```{r march-trades}
+merz_wallet$case_top_trades |>
+  filter(
+    case == "March 16",
+    proxy_wallet == "0x54e289262526f4cf3c347826b416ef341f7d5009"
+  ) |>
+  arrange(datetime) |>
+  transmute(
+    "Time (UTC)" = format(datetime, "%H:%M:%S", tz = "UTC"),
+    Outcome = outcome,
+    Side = side,
+    Price = round(price, 3),
+    "Volume (USD)" = num(volume_usd)
+  ) |>
+  kable(
+    booktabs = TRUE,
+    caption = "Largest recorded trades of the dominant wallet on March 16."
+  )
+```
+
+The wallet purchases Yes shares within approximately one hour. No individual hour is classified as a point outlier.
+
+# Conclusion
+
+- Point outliers exhibit higher wallet concentration in both markets.
+- Collective anomalies generally involve broader market participation.
+- Some collective anomalies are nevertheless dominated by individual wallets.
+- Point and collective anomaly detection capture complementary patterns of unusual trading activity.
+
+The findings are descriptive. Anomaly episodes may overlap, reference periods are matched by duration only, and the models are estimated retrospectively. Unusual trading activity does not necessarily indicate market manipulation or insider trading.

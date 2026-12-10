@@ -1,0 +1,572 @@
+---
+title: "Outlier Detection and Wallet Analysis"
+author: "Anne Wickel"
+date: "`r Sys.Date()`"
+output:
+  pdf_document:
+    toc: false
+    number_sections: true
+    fig_caption: true
+geometry: margin=2.5cm
+fontsize: 11pt
+header-includes:
+  - \usepackage{float}
+  - \floatplacement{figure}{H}
+  - \floatplacement{table}{H}
+---
+
+```{r setup, include=FALSE}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(lubridate)
+library(knitr)
+library(scales)
+
+project_dir <- "C:/Users/annew/Masterarbeit/Polymarket"
+
+knitr::opts_knit$set(root.dir = project_dir)
+
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = "center",
+  fig.pos = "H",
+  fig.width = 7,
+  fig.height = 3,
+  out.width = "95%",
+  dpi = 300
+)
+
+theme_set(
+  theme_bw(base_size = 11) +
+    theme(
+      panel.grid.minor = element_blank(),
+      legend.position = "bottom"
+    )
+)
+
+outliers <- readRDS(
+  file.path(
+    project_dir,
+    "results/outlier_detection/outlier_results.rds"
+  )
+) |>
+  arrange(hour)
+
+wallet <- readRDS(
+  file.path(
+    project_dir,
+    "results/wallet_analysis/wallet_results.rds"
+  )
+)
+
+episodes <- wallet$episode_wallet_summary
+hourly <- wallet$hourly_analysis
+comparison <- wallet$episode_comparison
+
+outlier_colors <- c(
+  "Normal" = "grey65",
+  "Outlier" = "#E69F00",
+  "Extreme outlier" = "#B2182B"
+)
+```
+
+# Point Outlier Detection
+
+Point outliers are identified using one-step-ahead
+predictive pseudo-residuals:
+
+\[
+r_t = \Phi^{-1}(F_t(y_t)).
+\]
+
+Randomized PIT values are used for zero observations.
+Positive observations exceeding the predictive 99.8%
+and 99.94% quantiles are classified as outliers and
+extreme outliers, respectively.
+
+```{r point-summary}
+tibble(
+  Distribution = c(
+    "Full",
+    "Conditional positive"
+  ),
+  Observations = c(
+    nrow(outliers),
+    sum(outliers$volume_usd > 0)
+  ),
+  Outliers = c(
+    sum(outliers$flagged),
+    sum(outliers$flagged_positive)
+  ),
+  Extreme = c(
+    sum(outliers$extreme),
+    sum(outliers$extreme_positive)
+  )
+) |>
+  kable(
+    caption = "Number of identified point outliers."
+  )
+```
+
+The full predictive distribution identifies
+`r sum(outliers$flagged)` outliers, including
+`r sum(outliers$extreme)` extreme outliers.
+All subsequent point outlier analyses are based
+on the full predictive distribution.
+
+```{r point-outliers, fig.cap="Hourly trading volume and identified point outliers.", fig.height=3}
+hourly |>
+  filter(volume_usd > 0) |>
+  ggplot(aes(hour, volume_usd)) +
+  geom_point(
+    color = "grey65",
+    size = 0.6,
+    alpha = 0.5
+  ) +
+  geom_point(
+    data = hourly |> filter(flagged),
+    aes(color = outlier_group),
+    size = 1.8
+  ) +
+  scale_color_manual(values = outlier_colors) +
+  scale_y_log10(
+    labels = label_dollar(accuracy = 0.01)
+  ) +
+  labs(
+    x = NULL,
+    y = "Trading volume (log scale)",
+    color = NULL
+  )
+```
+
+# Collective Anomaly Detection
+
+Collective anomalies are identified using standardized
+rolling sums of pseudo-residuals:
+
+\[
+S_t^{(k)}
+=
+\frac{1}{\sqrt{k}}
+\sum_{j=0}^{k-1}r_{t-j},
+\qquad k \in \{6,12,24,48\}.
+\]
+
+The empirical 99.8% quantile is used as the threshold
+for each window length. Overlapping or adjacent flagged
+windows are merged into episodes.
+
+```{r rolling-scores}
+window_lengths <- c(6, 12, 24, 48)
+
+rolling_scores <- bind_rows(
+  lapply(window_lengths, function(k) {
+
+    scores <- as.numeric(
+      stats::filter(
+        outliers$residual,
+        rep(1 / sqrt(k), k),
+        sides = 1
+      )
+    )
+
+    tibble(
+      hour = outliers$hour,
+      window = k,
+      score = scores,
+      empirical_threshold = quantile(
+        scores,
+        0.998,
+        na.rm = TRUE
+      )
+    )
+  })
+)
+
+rolling_scores |>
+  group_by(window) |>
+  summarise(
+    `Max. score` = max(score, na.rm = TRUE),
+    `Emp. threshold` = first(empirical_threshold),
+    `Exceedances` = sum(
+      score > empirical_threshold,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  left_join(
+    episodes |>
+      count(window, name = "Episodes"),
+    by = "window"
+  ) |>
+  rename(`Window (h)` = window) |>
+  kable(
+    digits = 2,
+    caption = "Collective anomaly detection results."
+  )
+```
+
+A total of `r nrow(episodes)` episodes are identified
+across the four window lengths. Episodes may overlap
+across window lengths.
+
+```{r rolling-plot, fig.cap="Rolling scores and empirical anomaly thresholds.", fig.height=4.5}
+rolling_scores |>
+  mutate(
+    window = factor(
+      window,
+      levels = window_lengths,
+      labels = paste(window_lengths, "hours")
+    )
+  ) |>
+  ggplot(aes(hour, score)) +
+  geom_line(
+    linewidth = 0.3,
+    color = "grey35",
+    na.rm = TRUE
+  ) +
+  geom_hline(
+    aes(yintercept = empirical_threshold),
+    color = "#B2182B",
+    linetype = "dashed",
+    linewidth = 0.5
+  ) +
+  geom_point(
+    data = function(x) {
+      x |> filter(score > empirical_threshold)
+    },
+    color = "#B2182B",
+    size = 0.9
+  ) +
+  facet_wrap(
+    ~ window,
+    ncol = 1
+  ) +
+  labs(
+    x = NULL,
+    y = "Rolling score"
+  )
+```
+
+# Wallet Analysis
+
+Wallet concentration is measured by the volume share
+of the largest wallet within the respective period.
+
+## General Statistics
+
+```{r wallet-summary}
+ws <- wallet$wallet_summary
+
+tibble(
+  Statistic = c(
+    "Number of wallets",
+    "Median trades per wallet",
+    "Median wallet volume (USD)",
+    "Single-trade wallets (%)",
+    "Top 1 wallet share (%)",
+    "Top 5 wallet share (%)",
+    "Top 10 wallet share (%)"
+  ),
+  Value = c(
+    comma(ws$n_wallets),
+    round(ws$median_trades, 1),
+    comma(round(ws$median_volume, 2)),
+    round(100 * ws$single_trade_share, 1),
+    round(100 * ws$top1_share, 1),
+    round(100 * ws$top5_share, 1),
+    round(100 * ws$top10_share, 1)
+  )
+) |>
+  kable(
+    caption = "General wallet statistics."
+  )
+```
+
+## Point Anomalies
+
+```{r point-wallet-summary}
+wallet$outlier_wallet_summary |>
+  mutate(
+    outlier_group = factor(
+      outlier_group,
+      levels = c(
+        "Normal",
+        "Outlier",
+        "Extreme outlier"
+      )
+    )
+  ) |>
+  arrange(outlier_group) |>
+  transmute(
+    Group = outlier_group,
+    Hours = n_hours,
+    `Median volume (USD)` = comma(round(median_volume)),
+    `Mean wallets` = round(mean_wallets, 1),
+    `Mean top-1 (%)` = round(100 * mean_top1_share, 1)
+  ) |>
+  kable(
+    caption = "Wallet participation and concentration in positive-volume hours. The outlier group excludes extreme outliers."
+  )
+```
+
+Anomalous hours exhibit higher wallet concentration
+despite increased wallet participation.
+
+The identified outliers are dominated by
+`r nrow(wallet$dominant_wallets)` distinct wallets,
+of which
+`r sum(wallet$dominant_wallets$n_outliers > 1)`
+dominate multiple anomalous hours.
+
+## Collective Anomalies
+
+Each episode is compared with the median of up to
+200 randomly selected reference periods of equal
+duration, excluding periods overlapping with collective
+anomalies. Only positive-volume reference periods
+are considered.
+
+```{r collective-wallet-summary}
+comparison |>
+  group_by(window) |>
+  summarise(
+    Episodes = n(),
+    `Higher volume` = sum(
+      total_volume > regular_volume,
+      na.rm = TRUE
+    ),
+    `More wallets` = sum(
+      n_wallets > regular_wallets,
+      na.rm = TRUE
+    ),
+    `Lower top-1 share` = sum(
+      top1_share < regular_top1_share,
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) |>
+  rename(`Window (h)` = window) |>
+  kable(
+    caption = "Number of episodes above or below the corresponding reference median."
+  )
+```
+
+In contrast to point anomalies,
+`r sum(comparison$top1_share < comparison$regular_top1_share, na.rm = TRUE)`
+of the `r nrow(comparison)` collective anomaly
+episodes exhibit lower wallet concentration than
+their reference median.
+
+# Case Studies
+
+## Venezuela: January 2026
+
+The highest rolling scores for the 12-, 24- and
+48-hour windows occur around January 3, 2026.
+
+```{r venezuela-setup, include=FALSE}
+event_date <- as_datetime(
+  "2026-01-03 00:00:00",
+  tz = "UTC"
+)
+
+venezuela_daily <- wallet$venezuela_daily_wallets |>
+  mutate(day = as_datetime(day, tz = "UTC"))
+```
+
+```{r venezuela-daily, fig.cap="Daily trading volume and active wallets. The dashed line marks the beginning of January 3.", fig.height=3.5}
+venezuela_daily |>
+  select(
+    day,
+    total_volume,
+    n_wallets
+  ) |>
+  pivot_longer(
+    cols = -day,
+    names_to = "measure",
+    values_to = "value"
+  ) |>
+  mutate(
+    measure = factor(
+      measure,
+      levels = c(
+        "total_volume",
+        "n_wallets"
+      ),
+      labels = c(
+        "Trading volume (USD)",
+        "Active wallets"
+      )
+    )
+  ) |>
+  ggplot(aes(day, value)) +
+  geom_col(
+    fill = "#2166AC",
+    width = 65000
+  ) +
+  geom_vline(
+    xintercept = event_date - hours(12),
+    linetype = "dashed",
+    color = "grey30"
+  ) +
+  facet_wrap(
+    ~ measure,
+    scales = "free_y",
+    ncol = 1
+  ) +
+  scale_x_datetime(
+    date_breaks = "1 day",
+    date_labels = "%d %b",
+    timezone = "UTC"
+  ) +
+  scale_y_continuous(
+    labels = label_comma()
+  ) +
+  labs(
+    x = NULL,
+    y = NULL
+  )
+```
+
+Trading volume and wallet participation both peak
+on January 2.
+
+```{r venezuela-episode}
+venezuela_episode <- comparison |>
+  filter(
+    window == 24,
+    episode_rank == 1
+  )
+
+bind_rows(
+  venezuela_episode |>
+    transmute(
+      Period = "Anomaly episode",
+      `Volume (USD)` = comma(round(total_volume)),
+      Wallets = n_wallets,
+      `Top-1 (%)` = round(100 * top1_share, 1)
+    ),
+  venezuela_episode |>
+    transmute(
+      Period = "Reference median",
+      `Volume (USD)` = comma(round(regular_volume)),
+      Wallets = regular_wallets,
+      `Top-1 (%)` = round(100 * regular_top1_share, 1)
+    )
+) |>
+  kable(
+    caption = "Comparison of the 39-hour Venezuela episode with reference periods."
+  )
+```
+
+### Trading Direction
+
+```{r venezuela-direction, fig.cap="Daily trading volume shares by outcome and trading side.", fig.height=2.8}
+direction_colors <- c(
+  "No BUY" = "#2166AC",
+  "No SELL" = "#92C5DE",
+  "Yes BUY" = "#B35806",
+  "Yes SELL" = "#F1A340"
+)
+
+wallet$venezuela_direction |>
+  mutate(
+    day = as_datetime(day, tz = "UTC"),
+    direction = factor(
+      paste(outcome, side),
+      levels = names(direction_colors)
+    )
+  ) |>
+  ggplot(
+    aes(day, volume_share, fill = direction)
+  ) +
+  geom_col(width = 65000) +
+  geom_vline(
+    xintercept = event_date - hours(12),
+    linetype = "dashed",
+    color = "grey30"
+  ) +
+  scale_fill_manual(
+    values = direction_colors
+  ) +
+  scale_y_continuous(
+    labels = label_percent()
+  ) +
+  scale_x_datetime(
+    date_breaks = "1 day",
+    date_labels = "%d %b",
+    timezone = "UTC"
+  ) +
+  labs(
+    x = NULL,
+    y = "Volume share",
+    fill = NULL
+  )
+```
+
+```{r direction-comparison}
+wallet$direction_comparison |>
+  mutate(
+    Direction = paste(outcome, side),
+    volume_share = round(100 * volume_share, 1)
+  ) |>
+  select(
+    period,
+    Direction,
+    volume_share
+  ) |>
+  pivot_wider(
+    names_from = Direction,
+    values_from = volume_share
+  ) |>
+  rename(Period = period) |>
+  kable(
+    caption = "Trading volume shares by outcome and side (in percent)."
+  )
+```
+
+No purchases account for approximately 82% of trading
+volume on January 1 and 2, compared with 56% outside
+the case study period.
+
+## April 30, 2026
+
+Two extreme point outliers are dominated by the same
+wallet, which executes two large No purchases.
+
+```{r april-summary}
+wallet$april_hourly |>
+  transmute(
+    `Hour (UTC)` = format(hour, "%H:%M"),
+    `Volume (USD)` = comma(round(volume_usd)),
+    `Wallet share (%)` = round(100 * wallet_share, 1),
+    `Remaining volume` = comma(round(remaining_volume)),
+    `99.8% quantile` = comma(round(q998))
+  ) |>
+  kable(
+    caption = "Contribution of the dominant wallet to the two anomalous hours."
+  )
+```
+
+The wallet accounts for more than 99% of trading
+volume in both hours. Subtracting its transactions
+reduces the observed volumes below the original
+predictive thresholds.
+
+# Conclusion
+
+- Point anomalies are frequently dominated by
+  individual wallets.
+- Collective anomalies predominantly involve
+  broader market participation.
+- The Venezuela and April 30 case studies illustrate
+  these contrasting patterns.
+
+The analysis is retrospective, and reference periods
+are matched by duration only. Wallet addresses do not
+necessarily represent distinct traders. Anomalies alone
+do not establish insider trading or market manipulation.
