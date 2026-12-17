@@ -1,0 +1,7 @@
+model,start_type,attempt,logLik,convergence,converged,boundary,hessian_ok,gradient_max,nested_ok,valid,runtime,selected
+M0,legacy_import,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+M1,legacy_import,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+M2,legacy_import,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+M3,legacy_import,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA,NA
+M4,default,1,-50175.4381601808,1,TRUE,FALSE,TRUE,0.0351647031493485,TRUE,TRUE,408.9287040233612,TRUE
+M5,default,1,-50175.113422062925,1,TRUE,FALSE,TRUE,0.007016346729029348,TRUE,TRUE,193.58033204078674,TRUE

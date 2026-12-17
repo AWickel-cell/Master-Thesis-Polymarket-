@@ -3,6 +3,7 @@ library(readr)
 library(LaMa)
 
 source("functions/ssm_functions.R")
+source("Generalization/functions/optimization.R")
 
 
 nll_hurdle <- function(par, y, x, z) {
@@ -44,57 +45,6 @@ nll_hurdle <- function(par, y, x, z) {
   if (!is.finite(nll)) return(1e12)
   
   nll
-}
-
-
-fit_candidate <- function(name, objective, start,
-                          parameter_names) {
-  
-  cat("\nFitting", name, "...\n")
-  
-  runtime <- system.time({
-    
-    fit <- tryCatch(
-      nlm(
-        f = objective,
-        p = start,
-        hessian = TRUE,
-        iterlim = 500
-      ),
-      error = function(e) {
-        message(conditionMessage(e))
-        NULL
-      }
-    )
-    
-  })[["elapsed"]]
-  
-  if (is.null(fit)) {
-    
-    fit <- list(
-      estimate = start,
-      minimum = NA_real_,
-      code = NA_integer_,
-      hessian = NULL
-    )
-  }
-  
-  names(fit$estimate) <- parameter_names
-  
-  fit$runtime <- runtime
-  
-  fit$converged <- (
-    isTRUE(fit$code %in% c(1, 2)) &&
-      is.finite(fit$minimum) &&
-      fit$minimum < 1e12 &&
-      all(is.finite(fit$estimate))
-  )
-  
-  cat("Convergence:", fit$code, "\n")
-  cat("Log-likelihood:", -fit$minimum, "\n")
-  cat("Runtime:", round(runtime, 1), "seconds\n")
-  
-  fit
 }
 
 
@@ -141,9 +91,13 @@ extract_parameters <- function(fit, model_name) {
 }
 
 
-run_model_fitting <- function(prepared, results_dir,
-                              criterion = "AIC",
-                              grid = seq(-5, 5, length.out = 151)) {
+run_model_fitting <- function(
+    prepared,
+    results_dir,
+    criterion = "AIC",
+    grid = seq(-5, 5, length.out = 151),
+    refit = FALSE,
+    import_legacy = FALSE) {
   
   criterion <- match.arg(criterion, c("AIC", "BIC"))
   
@@ -259,7 +213,227 @@ run_model_fitting <- function(prepared, results_dir,
     log(sd(log_y))
   )
   
+  cache_dir <- file.path(model_dir, "cache")
+  
+  dir.create(
+    cache_dir,
+    recursive = TRUE,
+    showWarnings = FALSE
+  )
+  
+  signature <- list(
+    data = data,
+    grid = grid,
+    x = x,
+    z = z,
+    R_version = R.version.string,
+    LaMa_version = as.character(packageVersion("LaMa")),
+    code = tools::md5sum(c(
+      "functions/ssm_functions.R",
+      "Generalization/functions/model_fitting.R",
+      "Generalization/functions/optimization.R"
+    ))
+  )
+  
+  legacy <- NULL
+  
+  legacy_path <- file.path(
+    model_dir,
+    "results.rds"
+  )
+  
+  if (import_legacy && !refit && file.exists(legacy_path)) {
+    
+    old <- readRDS(legacy_path)
+    
+    if (identical(old$data, data) &&
+        identical(old$grid, grid) &&
+        identical(old$temporal_covariates, colnames(x))) {
+      
+      legacy <- old$models
+      
+    } else {
+      
+      warning("Legacy data or grid differ; no legacy import.")
+    }
+  }
+  
   models <- list()
+  optimization_attempts <- list()
+  
+  fit_candidate <- function(
+    name,
+    objective,
+    start,
+    parameter_names) {
+    
+    id <- sub(":.*$", "", name)
+    
+    parents <- switch(
+      id,
+      M0 = character(),
+      M1 = "M0",
+      M2 = "M0",
+      M3 = c("M1", "M2"),
+      M4 = "M3",
+      M5 = "M4"
+    )
+    
+    references <- vapply(
+      parents,
+      function(p) {
+        if (isTRUE(models[[p]]$converged)) {
+          -models[[p]]$minimum
+        } else {
+          -Inf
+        }
+      },
+      numeric(1)
+    )
+    
+    reference <- if (any(is.finite(references))) {
+      max(references)
+    } else {
+      NULL
+    }
+    
+    path <- file.path(
+      cache_dir,
+      paste0(id, ".rds")
+    )
+    
+    key <- list(
+      signature = signature,
+      parameter_names = parameter_names,
+      start = start,
+      reference = reference
+    )
+    
+    valid_fit <- function(fit) {
+      
+      if (is.null(fit) ||
+          !identical(names(fit$estimate), parameter_names)) {
+        return(FALSE)
+      }
+      
+      checks <- check_fit(
+        fit,
+        parameter_names
+      )
+      
+      value <- tryCatch(
+        objective(fit$estimate),
+        error = function(e) NA_real_
+      )
+      
+      isTRUE(checks$valid) &&
+        is.finite(value) &&
+        abs(value - fit$minimum) <= 0.01 &&
+        (
+          is.null(reference) ||
+            -value >= reference - 0.01
+        )
+    }
+    
+    result <- NULL
+    
+    if (!refit && file.exists(path)) {
+      
+      cached <- tryCatch(
+        readRDS(path),
+        error = function(e) NULL
+      )
+      
+      if (!is.null(cached) &&
+          identical(cached$key, key) &&
+          isTRUE(cached$result$converged) &&
+          valid_fit(cached$result$fit)) {
+        
+        result <- cached$result
+        
+        cat("\nLoading cached", id, "\n")
+      }
+    }
+    
+    if (is.null(result) && !is.null(legacy)) {
+      
+      candidate <- legacy[[id]]
+      
+      robust_path <- file.path(
+        model_dir,
+        paste0(id, "_robust.rds")
+      )
+      
+      if (file.exists(robust_path)) {
+        
+        robust <- readRDS(robust_path)
+        
+        if (isTRUE(robust$converged) &&
+            valid_fit(robust$fit)) {
+          
+          result <- robust
+        }
+      }
+      
+      if (is.null(result) &&
+          isTRUE(candidate$converged) &&
+          valid_fit(candidate)) {
+        
+        result <- list(
+          fit = candidate,
+          converged = TRUE,
+          attempts = tibble(
+            model = id,
+            start_type = "legacy_import"
+          )
+        )
+      }
+      
+      if (!is.null(result)) {
+        cat("\nImporting existing", id, "\n")
+      }
+    }
+    
+    if (is.null(result)) {
+      
+      result <- fit_candidate_robust(
+        name = id,
+        objective = objective,
+        start = start,
+        parameter_names = parameter_names,
+        reference_loglik = reference,
+        force_multistart = FALSE
+      )
+    }
+    
+    saveRDS(
+      list(
+        key = key,
+        result = result
+      ),
+      path
+    )
+    
+    optimization_attempts[[id]] <<- result$attempts
+    
+    fit <- result$fit
+    
+    if (is.null(fit)) {
+      
+      fit <- list(
+        estimate = setNames(start, parameter_names),
+        minimum = NA_real_,
+        code = NA_integer_,
+        hessian = NULL,
+        runtime = result$runtime
+      )
+    }
+    
+    fit$converged <- isTRUE(result$converged)
+    
+    fit
+  }
+  
   
   models$M0 <- fit_candidate(
     name = "M0: Baseline Hurdle Model",
@@ -329,7 +503,7 @@ run_model_fitting <- function(prepared, results_dir,
   
   start4 <- c(
     get_start(models$M3, start3),
-    0
+    -1
   )
   
   models$M4 <- fit_candidate(
@@ -370,7 +544,11 @@ run_model_fitting <- function(prepared, results_dir,
         name = "M5: SSM with Market Uncertainty",
         objective = function(par) {
           nll_ssm_state_zero(
-            par, y, x_uncertainty, z, grid
+            par,
+            y,
+            x_uncertainty,
+            z,
+            grid
           )
         },
         start = start5,
@@ -494,8 +672,14 @@ run_model_fitting <- function(prepared, results_dir,
     file.path(model_dir, "latent_parameters.csv")
   )
   
+  write_csv(
+    bind_rows(optimization_attempts),
+    file.path(model_dir, "optimization_attempts.csv")
+  )
+  
   model_results <- list(
     models = models,
+    optimization_attempts = optimization_attempts,
     data = data,
     grid = grid,
     temporal_covariates = colnames(x),
@@ -520,8 +704,10 @@ run_model_fitting <- function(prepared, results_dir,
   cat("\nLatent parameters:\n")
   print(latent_parameters, width = Inf)
   
-  cat("\nSelected model (", criterion, "): ",
-      best_model, "\n", sep = "")
+  cat(
+    "\nSelected model (", criterion, "): ",
+    best_model, "\n", sep = ""
+  )
   
   model_results
 }
