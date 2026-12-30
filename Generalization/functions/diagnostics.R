@@ -12,6 +12,26 @@ predict_distributions <- function(model_results) {
     stop("No successfully fitted model available.")
   }
   
+  normalize_weights <- function(weights, tolerance = 1e-12) {
+    
+    if (any(!is.finite(weights))) {
+      stop("Non-finite state probabilities.")
+    }
+    
+    if (any(weights < -tolerance)) {
+      stop("Substantially negative state probabilities.")
+    }
+    
+    weights <- pmax(weights, 0)
+    total <- sum(weights)
+    
+    if (!is.finite(total) || total <= 0) {
+      stop("Invalid sum of state probabilities.")
+    }
+    
+    weights / total
+  }
+  
   par <- model_results$model$estimate
   data <- model_results$data
   
@@ -53,6 +73,15 @@ predict_distributions <- function(model_results) {
     par[["gamma_zero"]]
   } else 0
   
+  stopifnot(
+    all(is.finite(y)),
+    all(y >= 0),
+    all(is.finite(eta)),
+    all(is.finite(logit_pi)),
+    is.finite(sigma),
+    sigma > 0
+  )
+  
   if (latent) {
     
     phi <- tanh(par[["atanh_phi"]])
@@ -64,7 +93,23 @@ predict_distributions <- function(model_results) {
       grid = grid
     )
     
-    weights <- as.numeric(LaMa::stationary(transition))
+    stopifnot(
+      all(is.finite(transition)),
+      all(transition >= 0),
+      max(abs(rowSums(transition) - 1)) < 1e-10
+    )
+    
+    weights <- normalize_weights(
+      as.numeric(LaMa::stationary(transition))
+    )
+    
+    stationary_error <- max(
+      abs(as.numeric(weights %*% transition) - weights)
+    )
+    
+    if (stationary_error > 1e-10) {
+      stop("Invalid stationary distribution.")
+    }
     
   } else {
     
@@ -80,23 +125,18 @@ predict_distributions <- function(model_results) {
     
     predicted_weights[t, ] <- weights
     
-    pi_state <- plogis(
-      logit_pi[t] + gamma_zero * grid
-    )
+    state_logit <- logit_pi[t] + gamma_zero * grid
     
-    zero_probabilities[t, ] <- pi_state
+    zero_probabilities[t, ] <- plogis(state_logit)
     
     log_density <- if (y[t] == 0) {
       
-      plogis(
-        logit_pi[t] + gamma_zero * grid,
-        log.p = TRUE
-      )
+      plogis(state_logit, log.p = TRUE)
       
     } else {
       
       plogis(
-        logit_pi[t] + gamma_zero * grid,
+        state_logit,
         lower.tail = FALSE,
         log.p = TRUE
       ) +
@@ -110,17 +150,20 @@ predict_distributions <- function(model_results) {
     
     log_weights <- log(weights) + log_density
     
-    if (!any(is.finite(log_weights))) {
+    if (anyNA(log_weights) ||
+        !any(is.finite(log_weights))) {
       stop("Filtering failed at observation ", t)
     }
     
-    updated <- exp(log_weights - max(log_weights))
-    updated <- updated / sum(updated)
+    updated <- normalize_weights(
+      exp(log_weights - max(log_weights))
+    )
     
     filtered_weights[t, ] <- updated
     
-    weights <- as.numeric(updated %*% transition)
-    weights <- weights / sum(weights)
+    weights <- normalize_weights(
+      as.numeric(updated %*% transition)
+    )
   }
   
   list(

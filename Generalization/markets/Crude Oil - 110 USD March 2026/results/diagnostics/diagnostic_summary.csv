@@ -1,0 +1,2 @@
+n_observations,n_positive,observed_zero_share,predicted_zero_share,residual_mean,residual_sd,positive_residual_mean,positive_residual_sd
+756,755,0.0013227513227513227,0.001322750720218963,0.028978641148348243,0.9666332687663831,0.02030084005069735,1.0008312326048883

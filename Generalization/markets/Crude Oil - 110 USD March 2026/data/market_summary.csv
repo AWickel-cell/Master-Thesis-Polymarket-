@@ -1,0 +1,2 @@
+start_time,end_time,n_hours,n_trades,n_unique_transactions,n_wallets,n_zero,zero_share,total_volume,mean_volume,median_volume,max_volume
+2026-02-28T19:00:00Z,2026-04-01T08:00:00Z,757,35918,35918,9008,1,0.001321003963011889,4081479.6391599104,5391.6507782825765,2586.1932550546017,162397.75823744744

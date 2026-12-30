@@ -6,6 +6,7 @@ check_fit <- function(fit, parameter_names) {
     return(list(
       converged = FALSE,
       boundary = NA,
+      boundary_critical = NA,
       hessian_ok = FALSE,
       gradient_max = NA_real_,
       valid = FALSE
@@ -20,23 +21,40 @@ check_fit <- function(fit, parameter_names) {
     all(is.finite(par))
   
   boundary <- FALSE
+  boundary_critical <- FALSE
   
   if ("atanh_phi" %in% names(par)) {
+    
+    phi <- abs(tanh(par["atanh_phi"]))
+    
     boundary <- boundary ||
-      abs(tanh(par["atanh_phi"])) >= 0.9985
+      phi >= 0.9985
+    
+    boundary_critical <- boundary_critical ||
+      phi >= 0.99899
   }
   
   if ("log_sigma_s" %in% names(par)) {
+    
     sigma_s <- exp(par["log_sigma_s"])
     
-    boundary <- boundary ||
-      sigma_s <= 0.0105 ||
+    sigma_s_boundary <- sigma_s <= 0.0105 ||
       sigma_s >= 4.95
+    
+    boundary <- boundary || sigma_s_boundary
+    
+    boundary_critical <- boundary_critical ||
+      sigma_s_boundary
   }
   
   if ("log_sigma" %in% names(par)) {
-    boundary <- boundary ||
-      exp(par["log_sigma"]) <= 0.0105
+    
+    sigma_boundary <- exp(par["log_sigma"]) <= 0.0105
+    
+    boundary <- boundary || sigma_boundary
+    
+    boundary_critical <- boundary_critical ||
+      sigma_boundary
   }
   
   hessian_ok <- tryCatch({
@@ -63,9 +81,14 @@ check_fit <- function(fit, parameter_names) {
   list(
     converged = converged,
     boundary = boundary,
+    boundary_critical = boundary_critical,
     hessian_ok = hessian_ok,
     gradient_max = gradient_max,
-    valid = converged && !boundary && hessian_ok
+    valid = isTRUE(
+      converged &&
+        !boundary_critical &&
+        hessian_ok
+    )
   )
 }
 
@@ -241,6 +264,7 @@ fit_candidate_robust <- function(name,
       },
       converged = checks$converged,
       boundary = checks$boundary,
+      boundary_critical = checks$boundary_critical,
       hessian_ok = checks$hessian_ok,
       gradient_max = checks$gradient_max,
       nested_ok = nested_ok,
@@ -307,6 +331,15 @@ fit_candidate_robust <- function(name,
   if (!is.null(best_fit)) {
     best_fit$runtime <- total_runtime
     best_fit$converged <- converged
+  }
+  
+  if (converged &&
+      isTRUE(attempt_table$boundary[best_index])) {
+    
+    warning(
+      paste("Boundary warning for", name),
+      call. = FALSE
+    )
   }
   
   if (!converged) {
